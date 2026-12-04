@@ -1,7 +1,9 @@
 import sys
+import os
 import time
 import random
 import ctypes
+import subprocess
 from datetime import datetime
 import psutil
 
@@ -10,10 +12,13 @@ from PySide6.QtGui import QColor, QPainter, QBrush, QPen, QFont, QIcon, QAction,
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QTextEdit, QFrame, QStackedWidget, QDialog, QFormLayout,
-    QCheckBox, QSystemTrayIcon, QMenu
+    QCheckBox, QSystemTrayIcon, QMenu, QScrollArea, QComboBox, QSpinBox
 )
 
-from config import load_config, save_config, BASE_MODELS
+from config import (
+    load_config, save_config, BASE_MODELS, ALL_TOOLS,
+    POSITIONS, SYSTEM_PROTECTED_PROCESSES
+)
 from ai_worker import PollinationsWorker
 
 
@@ -33,11 +38,64 @@ def get_active_process_name():
     return ""
 
 
+def get_pc_uptime_str():
+    uptime_sec = int(time.time() - psutil.boot_time())
+    days, rem = divmod(uptime_sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, _ = divmod(rem, 60)
+    if days > 0:
+        return f"ПК: {days}д {hours}ч {minutes}м"
+    return f"ПК: {hours}ч {minutes}м"
+
+
+def kill_heavy_processes(cfg):
+    limit_mb = max(150, int(cfg.get("ram_limit_mb", 650)))
+    whitelist = {x.strip().lower() for x in cfg.get("ram_whitelist", []) if x.strip()}
+    games = {x.strip().lower() for x in cfg.get("game_processes", []) if x.strip()}
+    active_proc = get_active_process_name().lower()
+    my_pid = os.getpid()
+
+    killed_info = []
+    freed_mb = 0
+
+    for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+        try:
+            pid = proc.info["pid"]
+            if pid <= 4 or pid == my_pid:
+                continue
+            name = (proc.info["name"] or "").strip()
+            name_low = name.lower()
+            if not name_low:
+                continue
+
+            if (
+                name_low in SYSTEM_PROTECTED_PROCESSES
+                or name_low in whitelist
+                or name_low in games
+                or name_low == active_proc
+            ):
+                continue
+
+            mem_info = proc.info["memory_info"]
+            if not mem_info:
+                continue
+            rss_mb = mem_info.rss / (1024 * 1024)
+
+            if rss_mb >= limit_mb:
+                proc.terminate()
+                killed_info.append(f"{name} ({int(rss_mb)} МБ)")
+                freed_mb += int(rss_mb)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+        except Exception:
+            continue
+
+    return killed_info, freed_mb
 class EqualizerWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.bars = [12] * 14
-        self.setMinimumSize(110, 110)
+        self.setMinimumSize(105, 95)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_bars)
         self.timer.start(80)
@@ -61,13 +119,13 @@ class EqualizerWidget(QWidget):
 
         count = len(self.bars)
         gap = 4
-        bar_w = max(3, (w - 24 - gap * (count - 1)) // count)
+        bar_w = max(3, (w - 20 - gap * (count - 1)) // count)
         start_x = (w - (bar_w * count + gap * (count - 1))) // 2
 
         for i, val in enumerate(self.bars):
-            bh = max(6, int((h - 34) * (val / 100.0)))
+            bh = max(6, int((h - 32) * (val / 100.0)))
             x = start_x + i * (bar_w + gap)
-            y = h - 18 - bh
+            y = h - 14 - bh
             color = QColor(46, 204, 113) if val < 55 else QColor(52, 152, 219)
             painter.setBrush(QBrush(color))
             painter.setPen(Qt.NoPen)
@@ -75,21 +133,23 @@ class EqualizerWidget(QWidget):
 
         painter.setPen(QColor(170, 180, 195))
         painter.setFont(QFont("Segoe UI", 8))
-        painter.drawText(10, 16, "Звук / Активность")
+        painter.drawText(10, 15, "Нагрузка")
+
+
 class SettingsDialog(QDialog):
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
         self.cfg = cfg
-        self.setWindowTitle("Настройки Багет Визуал Редактора")
-        self.setFixedSize(460, 390)
+        self.setWindowTitle("Настройки Багет Визуал Редактора 1.1")
+        self.setFixedSize(520, 620)
         self.setStyleSheet("""
             QDialog { background-color: #14171f; color: #eef2f7; font-family: 'Segoe UI'; }
             QLabel { color: #cbd5e1; font-size: 12px; }
-            QLineEdit {
+            QLineEdit, QTextEdit, QComboBox, QSpinBox {
                 background-color: #1e2330; color: #ffffff; border: 1px solid #334155;
-                border-radius: 8px; padding: 6px; font-size: 12px;
+                border-radius: 8px; padding: 5px; font-size: 12px;
             }
-            QCheckBox { color: #e2e8f0; font-size: 12px; }
+            QCheckBox { color: #e2e8f0; font-size: 11px; }
             QPushButton {
                 background-color: #2563eb; color: white; border: none;
                 border-radius: 8px; padding: 8px 16px; font-weight: bold;
@@ -98,12 +158,67 @@ class SettingsDialog(QDialog):
         """)
 
         layout = QFormLayout(self)
-        layout.setSpacing(11)
+        layout.setSpacing(8)
 
-        self.api_input = QLineEdit(self.cfg.get("api_key", ""))
-        self.api_input.setEchoMode(QLineEdit.Password)
-        self.api_input.setPlaceholderText("sk_...")
-        layout.addRow("Ключ Pollinations (sk_...):", self.api_input)
+        pos_row = QHBoxLayout()
+        self.pos_combo = QComboBox()
+        for k, title in POSITIONS.items():
+            self.pos_combo.addItem(title, k)
+        cur_pos = self.cfg.get("position", "top_center")
+        idx = self.pos_combo.findData(cur_pos)
+        if idx >= 0:
+            self.pos_combo.setCurrentIndex(idx)
+
+        self.off_x = QSpinBox()
+        self.off_x.setRange(-1920, 1920)
+        self.off_x.setValue(int(self.cfg.get("offset_x", 0)))
+        self.off_x.setPrefix("X: ")
+
+        self.off_y = QSpinBox()
+        self.off_y.setRange(-1080, 1080)
+        self.off_y.setValue(int(self.cfg.get("offset_y", 0)))
+        self.off_y.setPrefix("Y: ")
+
+        pos_row.addWidget(self.pos_combo, 2)
+        pos_row.addWidget(self.off_x, 1)
+        pos_row.addWidget(self.off_y, 1)
+        layout.addRow("Позиция островка:", pos_row)
+
+        ram_row = QHBoxLayout()
+        self.ram_auto_cb = QCheckBox("Авто-закрывать жрущие ОЗУ")
+        self.ram_auto_cb.setChecked(self.cfg.get("ram_auto_kill", False))
+        self.ram_limit_spin = QSpinBox()
+        self.ram_limit_spin.setRange(200, 8192)
+        self.ram_limit_spin.setSingleStep(50)
+        self.ram_limit_spin.setValue(int(self.cfg.get("ram_limit_mb", 650)))
+        self.ram_limit_spin.setSuffix(" МБ")
+        ram_row.addWidget(self.ram_auto_cb)
+        ram_row.addWidget(self.ram_limit_spin)
+        layout.addRow("Контроль памяти:", ram_row)
+
+        self.ram_wl_input = QLineEdit(", ".join(self.cfg.get("ram_whitelist", [])))
+        layout.addRow("Не закрывать (белый список):", self.ram_wl_input)
+        tools_box = QVBoxLayout()
+        tools_box.setSpacing(2)
+        self.tool_checkboxes = {}
+        enabled = self.cfg.get("enabled_tools", {})
+        for key, title in ALL_TOOLS.items():
+            cb = QCheckBox(title)
+            cb.setChecked(enabled.get(key, True))
+            tools_box.addWidget(cb)
+            self.tool_checkboxes[key] = cb
+        layout.addRow("Активные модули:", tools_box)
+
+        self.apps_edit = QTextEdit()
+        self.apps_edit.setFixedHeight(65)
+        self.apps_edit.setPlaceholderText("Браузер | chrome.exe\nТелеграм | Telegram.exe")
+        lines = [
+            f"{i.get('title', '').strip()} | {i.get('cmd', '').strip()}"
+            for i in self.cfg.get("custom_apps", [])
+            if i.get("title") and i.get("cmd")
+        ]
+        self.apps_edit.setPlainText("\n".join(lines))
+        layout.addRow("Кнопки запуска\n(Название | .exe):", self.apps_edit)
 
         cm = self.cfg.get("custom_models", {"fast": "openai", "smart": "deepseek", "pro": "claude"})
         self.m_fast = QLineEdit(cm.get("fast", "openai"))
@@ -116,20 +231,20 @@ class SettingsDialog(QDialog):
         layout.addRow("3 базовые модели (ID):", models_box)
 
         self.interests_input = QLineEdit(", ".join(self.cfg.get("interests", [])))
-        layout.addRow("Темы новостей (через запятую):", self.interests_input)
+        layout.addRow("Темы новостей:", self.interests_input)
 
         self.games_input = QLineEdit(", ".join(self.cfg.get("game_processes", [])))
         layout.addRow("Процессы игр (.exe):", self.games_input)
 
-        self.quiet_cb = QCheckBox("Отключать авто-смену режимов в заданный период")
+        self.quiet_cb = QCheckBox("Блокировать авто-смену режимов в период")
         self.quiet_cb.setChecked(self.cfg.get("quiet_enabled", False))
         layout.addRow(self.quiet_cb)
 
         time_box = QHBoxLayout()
         self.q_start = QLineEdit(self.cfg.get("quiet_start", "23:00"))
-        self.q_start.setFixedWidth(70)
+        self.q_start.setFixedWidth(65)
         self.q_end = QLineEdit(self.cfg.get("quiet_end", "08:00"))
-        self.q_end.setFixedWidth(70)
+        self.q_end.setFixedWidth(65)
         time_box.addWidget(QLabel("С:"))
         time_box.addWidget(self.q_start)
         time_box.addWidget(QLabel("До:"))
@@ -142,7 +257,27 @@ class SettingsDialog(QDialog):
         layout.addRow(save_btn)
 
     def save_and_close(self):
-        self.cfg["api_key"] = self.api_input.text().strip()
+        self.cfg["position"] = self.pos_combo.currentData()
+        self.cfg["offset_x"] = self.off_x.value()
+        self.cfg["offset_y"] = self.off_y.value()
+
+        self.cfg["ram_auto_kill"] = self.ram_auto_cb.isChecked()
+        self.cfg["ram_limit_mb"] = self.ram_limit_spin.value()
+        self.cfg["ram_whitelist"] = [x.strip() for x in self.ram_wl_input.text().split(",") if x.strip()]
+
+        self.cfg["enabled_tools"] = {
+            k: cb.isChecked() for k, cb in self.tool_checkboxes.items()
+        }
+
+        parsed_apps = []
+        for raw_line in self.apps_edit.toPlainText().splitlines():
+            if "|" in raw_line:
+                parts = raw_line.split("|", 1)
+                title, cmd = parts[0].strip(), parts[1].strip()
+                if title and cmd:
+                    parsed_apps.append({"title": title, "cmd": cmd})
+        self.cfg["custom_apps"] = parsed_apps
+
         self.cfg["custom_models"] = {
             "fast": self.m_fast.text().strip() or "openai",
             "smart": self.m_smart.text().strip() or "deepseek",
@@ -228,6 +363,7 @@ class BaguetteOverlay(QWidget):
         self.current_visual_state = "desktop"
         self.chat_history = []
         self.worker = None
+        self.ram_tick_counter = 0
 
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
@@ -235,17 +371,16 @@ class BaguetteOverlay(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
 
         self.main_layout = QVBoxLayout(self)
-        self.main_layout.setContentsMargins(0, 4, 0, 0)
+        self.main_layout.setContentsMargins(0, 4, 0, 4)
         self.main_layout.setSpacing(8)
         self.main_layout.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
 
         self.capsule = CapsuleBar(self)
         self.capsule.setFixedSize(220, 34)
         self.capsule.clicked.connect(self.toggle_expand)
-        self.main_layout.addWidget(self.capsule, 0, Qt.AlignHCenter)
 
         self.hub_container = QWidget(self)
-        self.hub_container.setFixedSize(810, 325)
+        self.hub_container.setFixedSize(820, 330)
         self.hub_container.hide()
 
         hub_layout = QHBoxLayout(self.hub_container)
@@ -253,37 +388,49 @@ class BaguetteOverlay(QWidget):
         hub_layout.setSpacing(10)
 
         self.left_card = self.make_card()
-        self.left_card.setFixedWidth(250)
+        self.left_card.setFixedWidth(265)
         left_lay = QVBoxLayout(self.left_card)
         left_lay.setContentsMargins(10, 10, 10, 10)
-        left_lay.setSpacing(8)
+        left_lay.setSpacing(6)
 
-        lbl_tools = QLabel("Инструменты")
+        lbl_tools = QLabel("Инструменты и запуск")
         lbl_tools.setStyleSheet("color: #94a3b8; font-weight: bold; font-size: 11px;")
         left_lay.addWidget(lbl_tools)
 
         tools_body = QHBoxLayout()
         tools_body.setSpacing(8)
 
+        left_col = QVBoxLayout()
+        left_col.setSpacing(6)
+
         self.eq_widget = EqualizerWidget(self)
-        tools_body.addWidget(self.eq_widget)
+        left_col.addWidget(self.eq_widget)
 
-        btns_col = QVBoxLayout()
-        btns_col.setSpacing(6)
+        self.uptime_label = QLabel(get_pc_uptime_str())
+        self.uptime_label.setAlignment(Qt.AlignCenter)
+        self.uptime_label.setStyleSheet("""
+            QLabel {
+                background-color: #161b24; color: #38bdf8; border: 1px solid #293548;
+                border-radius: 8px; padding: 4px 6px; font-size: 10px; font-weight: bold;
+            }
+        """)
+        left_col.addWidget(self.uptime_label)
+        left_col.addStretch()
 
-        self.btn_news = self.make_side_btn("Лента")
-        self.btn_news.clicked.connect(self.show_news_feed)
+        tools_body.addLayout(left_col)
 
-        self.btn_clear = self.make_side_btn("Очистить")
-        self.btn_clear.clicked.connect(self.clear_chat)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; } QWidget { background: transparent; }")
 
-        self.btn_settings = self.make_side_btn("Настройки")
-        self.btn_settings.clicked.connect(self.open_settings)
+        self.btns_container = QWidget()
+        self.btns_col = QVBoxLayout(self.btns_container)
+        self.btns_col.setContentsMargins(0, 0, 2, 0)
+        self.btns_col.setSpacing(5)
+        scroll.setWidget(self.btns_container)
 
-        btns_col.addWidget(self.btn_news)
-        btns_col.addWidget(self.btn_clear)
-        btns_col.addWidget(self.btn_settings)
-        tools_body.addLayout(btns_col)
+        tools_body.addWidget(scroll, 1)
         left_lay.addLayout(tools_body)
 
         self.center_card = self.make_card()
@@ -302,6 +449,13 @@ class BaguetteOverlay(QWidget):
         self.chat_view.setReadOnly(True)
         self.chat_view.setStyleSheet(self.text_area_style())
         self.stack.addWidget(self.chat_view)
+
+        self.notes_edit = QTextEdit(self)
+        self.notes_edit.setPlaceholderText("Быстрые заметки — сохраняются автоматически...")
+        self.notes_edit.setPlainText(self.cfg.get("quick_note", ""))
+        self.notes_edit.setStyleSheet(self.text_area_style())
+        self.notes_edit.textChanged.connect(self.save_quick_note)
+        self.stack.addWidget(self.notes_edit)
 
         center_lay.addWidget(self.stack)
 
@@ -378,8 +532,8 @@ class BaguetteOverlay(QWidget):
         hub_layout.addWidget(self.center_card, 1)
         hub_layout.addWidget(self.right_card)
 
-        self.main_layout.addWidget(self.hub_container, 0, Qt.AlignHCenter)
-
+        self.apply_layout_order()
+        self.rebuild_tools_panel()
         self.refresh_button_styles()
         self.render_news_placeholder()
         self.reposition_window()
@@ -389,6 +543,106 @@ class BaguetteOverlay(QWidget):
         self.monitor_timer.start(1000)
         self.update_telemetry_and_mode()
 
+    def apply_layout_order(self):
+        while self.main_layout.count():
+            self.main_layout.takeAt(0)
+        pos = self.cfg.get("position", "top_center")
+        if pos == "bottom_center":
+            self.main_layout.addWidget(self.hub_container, 0, Qt.AlignHCenter)
+            self.main_layout.addWidget(self.capsule, 0, Qt.AlignHCenter)
+        else:
+            self.main_layout.addWidget(self.capsule, 0, Qt.AlignHCenter)
+            self.main_layout.addWidget(self.hub_container, 0, Qt.AlignHCenter)
+
+    def rebuild_tools_panel(self):
+        while self.btns_col.count():
+            item = self.btns_col.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        tools = self.cfg.get("enabled_tools", {})
+        has_eq = tools.get("equalizer", True)
+        has_up = tools.get("uptime", True)
+        self.eq_widget.setVisible(has_eq)
+        self.uptime_label.setVisible(has_up)
+        self.left_card.setFixedWidth(265 if (has_eq or has_up) else 150)
+
+        if tools.get("ram_killer", True):
+            is_on = self.cfg.get("ram_auto_kill", False)
+            btn_ram_auto = self.make_ram_btn(f"Авто-ОЗУ: {'ВКЛ' if is_on else 'ВЫКЛ'}", is_on)
+            btn_ram_auto.clicked.connect(self.toggle_ram_auto_kill)
+            self.btns_col.addWidget(btn_ram_auto)
+
+            btn_ram_now = self.make_side_btn("Очистить ОЗУ")
+            btn_ram_now.clicked.connect(self.run_manual_ram_clean)
+            self.btns_col.addWidget(btn_ram_now)
+
+        if tools.get("news", True):
+            btn_news = self.make_side_btn("Лента")
+            btn_news.clicked.connect(self.show_news_feed)
+            self.btns_col.addWidget(btn_news)
+
+        if tools.get("notes", True):
+            btn_notes = self.make_side_btn("Заметки")
+            btn_notes.clicked.connect(self.show_notes_pad)
+            self.btns_col.addWidget(btn_notes)
+
+        if tools.get("clear", True):
+            btn_clear = self.make_side_btn("Очистить чат")
+            btn_clear.clicked.connect(self.clear_chat)
+            self.btns_col.addWidget(btn_clear)
+
+        for app_item in self.cfg.get("custom_apps", []):
+            title = app_item.get("title", "").strip()
+            cmd = app_item.get("cmd", "").strip()
+            if title and cmd:
+                btn_app = self.make_app_btn(title)
+                btn_app.clicked.connect(lambda checked=False, c=cmd: self.launch_custom_app(c))
+                self.btns_col.addWidget(btn_app)
+
+        btn_settings = self.make_side_btn("Настройки")
+        btn_settings.clicked.connect(self.open_settings)
+        self.btns_col.addWidget(btn_settings)
+        self.btns_col.addStretch()
+
+    def toggle_ram_auto_kill(self):
+        self.cfg["ram_auto_kill"] = not self.cfg.get("ram_auto_kill", False)
+        save_config(self.cfg)
+        self.rebuild_tools_panel()
+        state_word = "включено" if self.cfg["ram_auto_kill"] else "выключено"
+        limit = self.cfg.get("ram_limit_mb", 650)
+        self.stack.setCurrentIndex(1)
+        self.chat_view.append(
+            f"<span style='color:#fbbf24;'><b>ОЗУ-контроль:</b></span> Авто-закрытие процессов свыше {limit} МБ {state_word}.<br>"
+        )
+
+    def run_manual_ram_clean(self):
+        killed, freed = kill_heavy_processes(self.cfg)
+        self.stack.setCurrentIndex(1)
+        if killed:
+            listed = ", ".join(killed)
+            self.chat_view.append(
+                f"<span style='color:#34d399;'><b>Очистка ОЗУ:</b></span> Закрыто: {listed}. Освобождено ~{freed} МБ.<br>"
+            )
+        else:
+            limit = self.cfg.get("ram_limit_mb", 650)
+            self.chat_view.append(
+                f"<span style='color:#94a3b8;'><b>Очистка ОЗУ:</b></span> Лишних процессов тяжелее {limit} МБ не найдено.<br>"
+            )
+
+    def launch_custom_app(self, cmd: str):
+        try:
+            subprocess.Popen(cmd, shell=True)
+        except Exception as e:
+            self.stack.setCurrentIndex(1)
+            self.chat_view.append(f"<span style='color:#f87171;'>Не удалось запустить {cmd}: {e}</span><br>")
+
+    def show_notes_pad(self):
+        self.stack.setCurrentIndex(2)
+
+    def save_quick_note(self):
+        self.cfg["quick_note"] = self.notes_edit.toPlainText()
+        save_config(self.cfg)
     def make_card(self):
         frame = QFrame(self)
         frame.setStyleSheet("""
@@ -403,13 +657,48 @@ class BaguetteOverlay(QWidget):
     def make_side_btn(self, text):
         btn = QPushButton(text, self)
         btn.setCursor(Qt.PointingHandCursor)
-        btn.setFixedHeight(34)
+        btn.setFixedHeight(26)
         btn.setStyleSheet("""
             QPushButton {
                 background-color: #1e2533; color: #e2e8f0; border: 1px solid #334155;
-                border-radius: 9px; font-size: 11px; font-weight: bold; padding: 0 8px;
+                border-radius: 8px; font-size: 11px; font-weight: bold; padding: 0 8px;
             }
             QPushButton:hover { background-color: #2b3548; }
+        """)
+        return btn
+
+    def make_ram_btn(self, text, active: bool):
+        btn = QPushButton(text, self)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFixedHeight(26)
+        if active:
+            btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #b45309; color: #fef3c7; border: 1px solid #f59e0b;
+                    border-radius: 8px; font-size: 11px; font-weight: bold; padding: 0 8px;
+                }
+                QPushButton:hover { background-color: #d97706; }
+            """)
+        else:
+            btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #27201c; color: #cbd5e1; border: 1px solid #57534e;
+                    border-radius: 8px; font-size: 11px; font-weight: bold; padding: 0 8px;
+                }
+                QPushButton:hover { background-color: #3a2f29; }
+            """)
+        return btn
+
+    def make_app_btn(self, text):
+        btn = QPushButton(text, self)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFixedHeight(26)
+        btn.setStyleSheet("""
+            QPushButton {
+                background-color: #162a3a; color: #7dd3fc; border: 1px solid #0284c7;
+                border-radius: 8px; font-size: 11px; font-weight: bold; padding: 0 8px;
+            }
+            QPushButton:hover { background-color: #1e3a52; }
         """)
         return btn
 
@@ -448,6 +737,7 @@ class BaguetteOverlay(QWidget):
                 btn.setStyleSheet("QPushButton { background-color: #7c3aed; color: white; border-radius: 6px; font-size: 10px; font-weight: bold; }")
             else:
                 btn.setStyleSheet("QPushButton { background-color: #1e2533; color: #94a3b8; border-radius: 6px; font-size: 10px; } QPushButton:hover { background-color: #293245; }")
+
     def set_manual_mode(self, mode_key):
         self.cfg["mode"] = mode_key
         save_config(self.cfg)
@@ -497,6 +787,19 @@ class BaguetteOverlay(QWidget):
         self.current_visual_state = state
         now_str = datetime.now().strftime("%H:%M")
 
+        if self.uptime_label.isVisible():
+            self.uptime_label.setText(get_pc_uptime_str())
+
+        if self.cfg.get("ram_auto_kill", False):
+            self.ram_tick_counter += 1
+            if self.ram_tick_counter >= 8:
+                self.ram_tick_counter = 0
+                killed, freed = kill_heavy_processes(self.cfg)
+                if killed and self.expanded:
+                    self.chat_view.append(
+                        f"<span style='color:#fbbf24;'><b>Авто-ОЗУ:</b></span> Закрыто {', '.join(killed)} (-{freed} МБ).<br>"
+                    )
+
         if state == "game":
             self.capsule.setFixedSize(215, 26)
             cpu = int(psutil.cpu_percent(interval=None))
@@ -513,14 +816,31 @@ class BaguetteOverlay(QWidget):
         self.reposition_window()
 
     def reposition_window(self):
-        screen = QApplication.primaryScreen().geometry()
+        screen = QApplication.primaryScreen().availableGeometry()
         if self.expanded:
-            w, h = 830, 385
+            w, h = 840, 390
         else:
             w = self.capsule.width() + 20
             h = self.capsule.height() + 10
-        x = (screen.width() - w) // 2
-        self.setGeometry(x, 0, w, h)
+
+        pos = self.cfg.get("position", "top_center")
+        ox = int(self.cfg.get("offset_x", 0))
+        oy = int(self.cfg.get("offset_y", 0))
+
+        if pos == "top_left":
+            x = screen.x() + 12 + ox
+            y = screen.y() + oy
+        elif pos == "top_right":
+            x = screen.x() + screen.width() - w - 12 + ox
+            y = screen.y() + oy
+        elif pos == "bottom_center":
+            x = screen.x() + (screen.width() - w) // 2 + ox
+            y = screen.y() + screen.height() - h - 4 + oy
+        else:
+            x = screen.x() + (screen.width() - w) // 2 + ox
+            y = screen.y() + oy
+
+        self.setGeometry(x, y, w, h)
 
     def toggle_expand(self):
         self.expanded = not self.expanded
@@ -542,9 +862,6 @@ class BaguetteOverlay(QWidget):
 
     def show_news_feed(self):
         self.stack.setCurrentIndex(0)
-        if not self.cfg.get("api_key"):
-            self.render_news_placeholder()
-            return
         interests = ", ".join(self.cfg.get("interests", []))
         prompt = (
             f"Сделай короткую интересную подборку из 3 свежих заметок или идей по моим интересам: {interests}. "
@@ -563,8 +880,11 @@ class BaguetteOverlay(QWidget):
         dlg = SettingsDialog(self.cfg, self)
         if dlg.exec():
             self.cfg = load_config()
+            self.apply_layout_order()
+            self.rebuild_tools_panel()
             self.refresh_button_styles()
             self.render_news_placeholder()
+            self.reposition_window()
 
     def send_prompt(self):
         text = self.prompt_input.text().strip()
@@ -584,7 +904,6 @@ class BaguetteOverlay(QWidget):
         model_id = self.cfg.get("custom_models", {}).get(preset, "openai")
 
         self.worker = PollinationsWorker(
-            api_key=self.cfg.get("api_key", ""),
             prompt=prompt_text,
             style_key=self.cfg.get("ai_style", "friend"),
             history=self.chat_history if target == "chat" else [],
@@ -631,6 +950,10 @@ def create_tray_icon(app, overlay):
     act_toggle = QAction("Открыть / Свернуть остров", menu)
     act_toggle.triggered.connect(overlay.toggle_expand)
     menu.addAction(act_toggle)
+
+    act_clean = QAction("Очистить ОЗУ сейчас", menu)
+    act_clean.triggered.connect(overlay.run_manual_ram_clean)
+    menu.addAction(act_clean)
 
     act_settings = QAction("Настройки", menu)
     act_settings.triggered.connect(overlay.open_settings)
