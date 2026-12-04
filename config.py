@@ -3,10 +3,26 @@ import os
 
 CONFIG_PATH = "baguette_config.json"
 
+POLLINATIONS_ENDPOINT = "https://gen.pollinations.ai/v1/chat/completions"
+
+# 3 базовые модели из каталога Pollinations (названия и ID можно поменять под свои)
+BASE_MODELS = {
+    "fast": ("Быстрая", "openai"),
+    "smart": ("Умная", "deepseek"),
+    "pro": ("Мощная", "claude")
+}
+
 DEFAULT_CONFIG = {
-    "gemini_api_key": "",
-    "ai_style": "friend",
-    "mode": "auto",
+    "api_key": "",
+    "api_base_url": POLLINATIONS_ENDPOINT,
+    "model_preset": "fast",   # fast | smart | pro
+    "custom_models": {
+        "fast": "openai",
+        "smart": "deepseek",
+        "pro": "claude"
+    },
+    "ai_style": "friend",     # simple | friend | classic
+    "mode": "auto",           # auto | desktop | work | game
     "quiet_enabled": False,
     "quiet_start": "23:00",
     "quiet_end": "08:00",
